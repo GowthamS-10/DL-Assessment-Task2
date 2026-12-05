@@ -1,219 +1,239 @@
-"""Task 2: a small, reproducible PyTorch training pipeline."""
 
-from __future__ import annotations
-
-import argparse
-import csv
+import copy
 import os
 import random
-import sys
-from pathlib import Path
-
-# Keep the bundled Windows Python DLL directory visible to PyTorch's native extension.
-_python_dll_dir = os.add_dll_directory(sys.base_prefix) if os.name == "nt" else None
 
 import numpy as np
+import pandas as pd
 import torch
+import torch.nn as nn
 from sklearn.datasets import load_breast_cancer
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score
 from sklearn.model_selection import train_test_split
-from torch import nn
+from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset
 
-
 SEED = 42
-ROOT = Path(__file__).resolve().parent
-DATA_PATH = ROOT / "data" / "breast_cancer.csv"
+CSV_PATH = "breast_cancer.csv"   # replace with the trainer's CSV if provided
+TARGET_COL = "target"
+BATCH_SIZE = 32
+EPOCHS = 40
+LR = 1e-3
+WEIGHT_DECAY = 1e-4
+PATIENCE = 7                     # early-stopping patience (epochs)
+MODEL_PATH = "mlp_state_dict.pt"
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def seed_everything(seed: int = SEED) -> None:
+def set_seed(seed: int = SEED) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.set_num_threads(1)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
 
-def make_csv_if_missing(path: Path = DATA_PATH) -> None:
-    """Materialize sklearn's bundled dataset so CsvDataset reads an actual CSV."""
-    if path.exists():
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    dataset = load_breast_cancer()
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow([*dataset.feature_names, "target"])
-        writer.writerows(np.column_stack((dataset.data, dataset.target)))
+set_seed()
 
+
+if not os.path.exists(CSV_PATH):
+    bc = load_breast_cancer(as_frame=True)
+    df_full = bc.frame                    # 30 feature columns + "target"
+    df_full.to_csv(CSV_PATH, index=False)
+    print(f"Wrote {CSV_PATH} ({df_full.shape[0]} rows, {df_full.shape[1]} cols)")
+
+df = pd.read_csv(CSV_PATH)
+train_df, val_df = train_test_split(
+    df, test_size=0.2, stratify=df[TARGET_COL], random_state=SEED
+)
+
+feature_cols = [c for c in df.columns if c != TARGET_COL]
+scaler = StandardScaler().fit(train_df[feature_cols])   # fit on TRAIN only (no leakage)
 
 class CsvDataset(Dataset):
-    """Read selected rows from a CSV and standardize features with train stats."""
+    """Tabular dataset from a DataFrame/CSV with an already-fitted scaler."""
 
-    def __init__(self, csv_path: Path, indices: np.ndarray, mean: np.ndarray, scale: np.ndarray):
-        with csv_path.open("r", newline="", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
-            if reader.fieldnames is None or "target" not in reader.fieldnames:
-                raise ValueError("CSV must contain feature columns and a 'target' column")
-            self.feature_names = [name for name in reader.fieldnames if name != "target"]
-            rows = list(reader)
-
-        all_features = np.asarray(
-            [[float(row[name]) for name in self.feature_names] for row in rows], dtype=np.float32
-        )
-        all_labels = np.asarray([float(row["target"]) for row in rows], dtype=np.float32)
-        self.features = ((all_features[indices] - mean) / scale).astype(np.float32)
-        self.labels = all_labels[indices].reshape(-1, 1).astype(np.float32)
+    def __init__(self, data, target_col: str, scaler: StandardScaler):
+        if isinstance(data, str):            # allow a CSV path too
+            data = pd.read_csv(data)
+        X = data.drop(columns=[target_col]).values.astype(np.float32)
+        y = data[target_col].values.astype(np.float32)
+        X = scaler.transform(X).astype(np.float32)
+        self.X = torch.from_numpy(X)
+        self.y = torch.from_numpy(y).unsqueeze(1)   # shape (N, 1) for BCEWithLogitsLoss
 
     def __len__(self) -> int:
-        return len(self.labels)
+        return len(self.y)
 
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
-        return torch.from_numpy(self.features[index]), torch.from_numpy(self.labels[index])
+    def __getitem__(self, idx):
+        return self.X[idx], self.y[idx]
+
+
+train_ds = CsvDataset(train_df, TARGET_COL, scaler)
+val_ds = CsvDataset(val_df, TARGET_COL, scaler)
+
+g = torch.Generator().manual_seed(SEED)
+train_loader = DataLoader(
+    train_ds,
+    batch_size=BATCH_SIZE,
+    shuffle=True,
+    generator=g,
+    # BatchNorm1d fails on a batch of size 1 in train mode; drop only in that edge case
+    drop_last=(len(train_ds) % BATCH_SIZE == 1),
+)
+val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False)
+
+print(f"Train samples: {len(train_ds)} | Val samples: {len(val_ds)} | "
+      f"Features: {train_ds.X.shape[1]}")
 
 
 class MLP(nn.Module):
-    """30 -> 48 -> 48 -> 1 binary classifier (4,081 parameters)."""
-
-    def __init__(self, input_features: int):
+    def __init__(self, in_features: int, hidden=(64, 32), dropout: float = 0.3):
         super().__init__()
-        self.layers = nn.Sequential(
-            nn.Linear(input_features, 48),
-            nn.BatchNorm1d(48),
-            nn.ReLU(),
-            nn.Dropout(p=0.25),
-            nn.Linear(48, 48),
-            nn.BatchNorm1d(48),
-            nn.ReLU(),
-            nn.Dropout(p=0.25),
-            nn.Linear(48, 1),
-        )
+        layers = []
+        prev = in_features
+        for h in hidden:
+            layers += [
+                nn.Linear(prev, h),
+                nn.BatchNorm1d(h),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+            ]
+            prev = h
+        layers.append(nn.Linear(prev, 1))      # single logit for binary classification
+        self.net = nn.Sequential(*layers)
 
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        return self.layers(features)
+    def forward(self, x):
+        return self.net(x)
 
 
-def evaluate(model: nn.Module, loader: DataLoader, device: torch.device) -> tuple[float, torch.Tensor]:
+def count_parameters(model: nn.Module):
+    total = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    return total, trainable
+
+
+n_features = train_ds.X.shape[1]
+model = MLP(n_features).to(DEVICE)
+print(model)
+total, trainable = count_parameters(model)
+print(f"Total parameters: {total:,} | Trainable: {trainable:,}")
+
+criterion = nn.BCEWithLogitsLoss()
+optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+
+
+@torch.no_grad()
+def evaluate(model: nn.Module, loader: DataLoader):
+    """Returns (mean loss, accuracy, all logits) with the model in eval mode."""
     model.eval()
-    predictions, labels = [], []
-    with torch.no_grad():
-        for features, targets in loader:
-            logits = model(features.to(device))
-            predictions.append(torch.sigmoid(logits).cpu())
-            labels.append(targets)
-    probabilities = torch.cat(predictions)
-    targets = torch.cat(labels)
-    accuracy = float(((probabilities >= 0.5) == targets.bool()).float().mean().item())
-    return accuracy, probabilities
+    total_loss, correct, n = 0.0, 0, 0
+    all_logits = []
+    for xb, yb in loader:
+        xb, yb = xb.to(DEVICE), yb.to(DEVICE)
+        logits = model(xb)
+        total_loss += criterion(logits, yb).item() * xb.size(0)
+        preds = (torch.sigmoid(logits) >= 0.5).float()
+        correct += (preds == yb).sum().item()
+        n += xb.size(0)
+        all_logits.append(logits.cpu())
+    return total_loss / n, correct / n, torch.cat(all_logits)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, default=DATA_PATH, help="Breast-cancer CSV path")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs")
-    parser.add_argument("--epochs", type=int, default=40)
-    parser.add_argument("--patience", type=int, default=8)
-    args = parser.parse_args()
+history = {"train_loss": [], "val_loss": [], "val_acc": []}
+best_val_loss = float("inf")
+best_state = None
+best_epoch = 0
+epochs_no_improve = 0
 
-    seed_everything()
-    make_csv_if_missing(args.data)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+for epoch in range(1, EPOCHS + 1):
+    model.train()
+    running_loss, seen = 0.0, 0
+    for xb, yb in train_loader:
+        xb, yb = xb.to(DEVICE), yb.to(DEVICE)
 
-    with args.data.open("r", newline="", encoding="utf-8") as handle:
-        reader = csv.DictReader(handle)
-        if reader.fieldnames is None or "target" not in reader.fieldnames:
-            raise ValueError("CSV must contain feature columns and a 'target' column")
-        feature_names = [name for name in reader.fieldnames if name != "target"]
-        records = list(reader)
-    features = np.asarray([[float(row[name]) for name in feature_names] for row in records], dtype=np.float32)
-    labels = np.asarray([int(float(row["target"])) for row in records], dtype=np.int64)
-    indices = np.arange(len(labels))
-    train_indices, val_indices = train_test_split(
-        indices, test_size=0.2, stratify=labels, random_state=SEED
-    )
+        optimizer.zero_grad()            # 1. reset gradients
+        logits = model(xb)               # 2. forward
+        loss = criterion(logits, yb)     # 3. loss
+        loss.backward()                  # 4. backward
+        optimizer.step()                 # 5. update weights
 
-    # Fit scaling statistics only on the training partition to avoid leakage.
-    mean = features[train_indices].mean(axis=0)
-    scale = features[train_indices].std(axis=0)
-    scale[scale == 0.0] = 1.0
-    train_dataset = CsvDataset(args.data, train_indices, mean, scale)
-    val_dataset = CsvDataset(args.data, val_indices, mean, scale)
-    generator = torch.Generator().manual_seed(SEED)
-    train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True, generator=generator)
-    val_loader = DataLoader(val_dataset, batch_size=32, shuffle=False)
+        running_loss += loss.item() * xb.size(0)
+        seen += xb.size(0)
 
-    model = MLP(input_features=len(feature_names)).to(device)
-    parameter_count = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
-    print(f"Params: {parameter_count:,}")
+    train_loss = running_loss / seen
+    val_loss, val_acc, _ = evaluate(model, val_loader)
+    history["train_loss"].append(train_loss)
+    history["val_loss"].append(val_loss)
+    history["val_acc"].append(val_acc)
 
-    criterion = nn.BCEWithLogitsLoss()
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-    best_accuracy = -1.0
-    best_epoch = 0
-    best_state = None
-    epochs_without_improvement = 0
+    print(f"Epoch {epoch:02d}/{EPOCHS} | train_loss {train_loss:.4f} | "
+          f"val_loss {val_loss:.4f} | val_acc {val_acc:.4f}")
 
-    for epoch in range(1, args.epochs + 1):
-        model.train()
-        total_loss = 0.0
-        total_examples = 0
-        for batch_features, batch_labels in train_loader:
-            batch_features = batch_features.to(device)
-            batch_labels = batch_labels.to(device)
-            optimizer.zero_grad()
-            logits = model(batch_features)
-            loss = criterion(logits, batch_labels)
-            loss.backward()
-            optimizer.step()
-            total_loss += float(loss.item()) * len(batch_labels)
-            total_examples += len(batch_labels)
+    # Early stopping on validation loss (keeps the best weights)
+    if val_loss < best_val_loss - 1e-4:
+        best_val_loss = val_loss
+        best_state = copy.deepcopy(model.state_dict())
+        best_epoch = epoch
+        epochs_no_improve = 0
+    else:
+        epochs_no_improve += 1
+        if epochs_no_improve >= PATIENCE:
+            print(f"Early stopping at epoch {epoch} "
+                  f"(no val_loss improvement for {PATIENCE} epochs).")
+            break
 
-        train_loss = total_loss / total_examples
-        val_accuracy, _ = evaluate(model, val_loader, device)
-        print(f"Epoch {epoch:02d}/{args.epochs} | train_loss={train_loss:.4f} | val_accuracy={val_accuracy:.4f}")
+model.load_state_dict(best_state)
+print(f"Restored best weights from epoch {best_epoch} (val_loss {best_val_loss:.4f})")
 
-        if val_accuracy > best_accuracy:
-            best_accuracy = val_accuracy
-            best_epoch = epoch
-            best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
-            epochs_without_improvement = 0
-        else:
-            epochs_without_improvement += 1
-            if epochs_without_improvement >= args.patience:
-                print(f"Early stopping after epoch {epoch} (patience={args.patience}).")
-                break
+torch.save(model.state_dict(), MODEL_PATH)
+print(f"Saved state_dict to {MODEL_PATH}")
 
-    assert best_state is not None
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = args.output_dir / "best_model_state.pt"
-    torch.save(best_state, checkpoint_path)
+_, acc_original, logits_original = evaluate(model, val_loader)
 
-    model.load_state_dict(best_state)
-    model.eval()
-    best_accuracy_check, val_probabilities = evaluate(model, val_loader, device)
-    print(f"Best val accuracy {best_accuracy:.2f} at epoch {best_epoch}")
+loaded_model = MLP(n_features).to(DEVICE)
+loaded_model.load_state_dict(torch.load(MODEL_PATH, map_location=DEVICE))
+loaded_model.eval()                       # disables Dropout, BatchNorm uses running stats
 
-    reloaded_model = MLP(input_features=len(feature_names)).to(device)
-    reloaded_state = torch.load(checkpoint_path, map_location=device, weights_only=True)
-    reloaded_model.load_state_dict(reloaded_state)
-    reloaded_model.eval()
-    reloaded_accuracy, reloaded_probabilities = evaluate(reloaded_model, val_loader, device)
-    identical_predictions = torch.equal(val_probabilities, reloaded_probabilities)
-    identical_accuracy = reloaded_accuracy == best_accuracy_check
-    print(f"Reloaded model accuracy: {reloaded_accuracy:.2f} (identical={identical_predictions and identical_accuracy})")
+_, acc_loaded, logits_loaded = evaluate(loaded_model, val_loader)
 
-    # Compare against sklearn with the same split and training-only scaling.
-    x_train = ((features[train_indices] - mean) / scale)
-    x_val = ((features[val_indices] - mean) / scale)
-    baseline = LogisticRegression(max_iter=2000, random_state=SEED)
-    baseline.fit(x_train, labels[train_indices])
-    baseline_accuracy = float(baseline.score(x_val, labels[val_indices]))
-    print(f"Scikit-learn logistic regression val accuracy: {baseline_accuracy:.2f}")
-    print(f"Saved state_dict: {checkpoint_path}")
+print(f"Original model val accuracy: {acc_original:.4f}")
+print(f"Loaded   model val accuracy: {acc_loaded:.4f}")
+assert acc_original == acc_loaded, "Accuracies differ!"
+assert torch.equal(logits_original, logits_loaded), "Logits differ!"
+print("Verified: accuracy and every output logit are identical after reload.")
 
-    if not (identical_predictions and identical_accuracy):
-        raise RuntimeError("Reloaded model predictions did not exactly match the saved model")
+X_train = scaler.transform(train_df[feature_cols])
+X_val = scaler.transform(val_df[feature_cols])
+y_train, y_val = train_df[TARGET_COL].values, val_df[TARGET_COL].values
+
+logreg = LogisticRegression(max_iter=1000, random_state=SEED)
+logreg.fit(X_train, y_train)
+acc_logreg = accuracy_score(y_val, logreg.predict(X_val))
+
+print("\n=== Comparison on validation set ===")
+print(f"PyTorch MLP          : {acc_loaded:.4f}")
+print(f"Logistic Regression  : {acc_logreg:.4f}")
+diff = acc_loaded - acc_logreg
+print(f"Difference (MLP - LR): {diff:+.4f}")
 
 
-if __name__ == "__main__":
-    main()
+try:
+    import matplotlib.pyplot as plt
+
+    fig, ax1 = plt.subplots(figsize=(8, 4))
+    ax1.plot(history["train_loss"], label="train loss")
+    ax1.plot(history["val_loss"], label="val loss")
+    ax1.set_xlabel("epoch")
+    ax1.set_ylabel("loss")
+    ax2 = ax1.twinx()
+    ax2.plot(history["val_acc"], color="green", label="val acc")
+    ax2.set_ylabel("accuracy")
+    fig.legend(loc="center right")
+    fig.tight_layout()
+    fig.savefig("training_curves.png", dpi=120)
+    print("Saved training_curves.png")
+except ImportError:
+    pass
